@@ -212,11 +212,25 @@ header:    t=1700000000,v1=279de12b5d5c5157d75c884b6cad8caef222af865638c922969ed
 
 ## Delivery, retries, and backoff
 
-Only a `2xx` response counts as success. Any non-`2xx` status, connection error,
-timeout, or oversized response is a failed attempt. The dispatcher's default
-timeouts are 5 seconds to connect and 10 seconds per read, and it reads at most
-64 KiB of the response body. Return a response promptly and keep the body
-small.
+Only a `2xx` response counts as success. Any non-`2xx` status, redirect (`3xx`),
+blocked destination, connection error, timeout, or oversized response is a
+failed attempt. The dispatcher's default timeouts are 5 seconds to connect and
+10 seconds per read, and it reads at most 64 KiB of the response body. Return a
+response promptly and keep the body small.
+
+### Destination restrictions and redirects
+
+- **Public HTTP(S) destinations only**: Subscription URLs must use `http` or
+  `https`. Before connecting—and again at socket connect time to resist DNS
+  rebinding—the dispatcher resolves the destination hostname and refuses
+  loopback, private, link-local, multicast, unspecified, reserved, and
+  non-global addresses (including IPv4-mapped IPv6 encodings). If any resolved
+  address is disallowed, the delivery fails with reason `blocked_destination`
+  without opening a socket or logging the URL.
+- **No redirect following**: HTTP `3xx` redirect responses are never followed.
+  A redirect is treated as a failed delivery, records the `3xx` status code and
+  stable reason `redirect_not_allowed`, and never logs the subscriber URL or
+  the `Location` target.
 
 Deliveries are leased before dispatch so multiple workers do not send the same
 row concurrently:

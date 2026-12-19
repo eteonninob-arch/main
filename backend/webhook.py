@@ -13,7 +13,9 @@ from psycopg.types.json import Jsonb
 
 from db import get_connection, database_url
 from fetch_external import (
+    BlockedDestinationError,
     FetchTimeoutError,
+    RedirectNotAllowedError,
     ResponseTooLargeError,
     safe_urlopen,
 )
@@ -34,6 +36,9 @@ _DEFAULT_MAX_RESPONSE_BYTES: int = 65_536  # 64 KiB
 
 MAX_RETRIES = 5
 RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400] # 10s, 1m, 5m, 1h, 1d
+
+FAILURE_REASON_BLOCKED_DESTINATION = "blocked_destination"
+FAILURE_REASON_REDIRECT_NOT_ALLOWED = "redirect_not_allowed"
 
 
 # Fixed allow-list of event types a subscription may filter on.
@@ -184,7 +189,14 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
         return results
 
 
-def update_delivery_status(delivery_id: int, success: bool, status_code: Optional[int], retry_count: int) -> None:
+def update_delivery_status(
+    delivery_id: int,
+    success: bool,
+    status_code: Optional[int],
+    retry_count: int,
+    *,
+    failure_reason: Optional[str] = None,
+) -> None:
     if not database_url():
         return
     now = datetime.now(timezone.utc)
@@ -262,6 +274,7 @@ def dispatch_webhook(
 
     success = False
     status_code = None
+    failure_reason: Optional[str] = None
 
     try:
         result = safe_urlopen(
@@ -269,16 +282,44 @@ def dispatch_webhook(
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             max_bytes=max_response_bytes,
+            block_private_networks=True,
+            follow_redirects=False,
         )
         status_code = result.status
         if 200 <= status_code < 300:
             success = True
+        elif 300 <= status_code < 400:
+            failure_reason = FAILURE_REASON_REDIRECT_NOT_ALLOWED
+            LOGGER.warning(
+                "Webhook delivery %d: failed reason=%s status=%d",
+                delivery["delivery_id"],
+                failure_reason,
+                status_code,
+            )
         else:
             LOGGER.warning(
                 "Webhook delivery %d: non-2xx status %d",
                 delivery["delivery_id"],
                 status_code,
             )
+
+    except BlockedDestinationError:
+        failure_reason = FAILURE_REASON_BLOCKED_DESTINATION
+        LOGGER.warning(
+            "Webhook delivery %d: failed reason=%s",
+            delivery["delivery_id"],
+            failure_reason,
+        )
+
+    except RedirectNotAllowedError as exc:
+        status_code = exc.status_code
+        failure_reason = FAILURE_REASON_REDIRECT_NOT_ALLOWED
+        LOGGER.warning(
+            "Webhook delivery %d: failed reason=%s status=%d",
+            delivery["delivery_id"],
+            failure_reason,
+            exc.status_code,
+        )
 
     except FetchTimeoutError as exc:
         LOGGER.warning(
@@ -296,11 +337,20 @@ def dispatch_webhook(
 
     except urllib.error.HTTPError as exc:
         status_code = exc.code
-        LOGGER.warning(
-            "Webhook delivery %d: HTTP error %d",
-            delivery["delivery_id"],
-            exc.code,
-        )
+        if 300 <= exc.code < 400:
+            failure_reason = FAILURE_REASON_REDIRECT_NOT_ALLOWED
+            LOGGER.warning(
+                "Webhook delivery %d: failed reason=%s status=%d",
+                delivery["delivery_id"],
+                failure_reason,
+                exc.code,
+            )
+        else:
+            LOGGER.warning(
+                "Webhook delivery %d: HTTP error %d",
+                delivery["delivery_id"],
+                exc.code,
+            )
 
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning(
@@ -309,9 +359,18 @@ def dispatch_webhook(
             type(exc).__name__,
         )
 
-    update_delivery_status(
-        delivery["delivery_id"], success, status_code, delivery["retry_count"]
-    )
+    if failure_reason is not None:
+        update_delivery_status(
+            delivery["delivery_id"],
+            success,
+            status_code,
+            delivery["retry_count"],
+            failure_reason=failure_reason,
+        )
+    else:
+        update_delivery_status(
+            delivery["delivery_id"], success, status_code, delivery["retry_count"]
+        )
 
 
 class WebhookWorker(threading.Thread):
