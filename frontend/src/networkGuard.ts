@@ -63,6 +63,11 @@ export function networkName(passphrase: string): string {
   return KNOWN_PASSPHRASES[trimmed] ?? formatCustomNetworkLabel(trimmed)
 }
 
+/** Return true when `passphrase` is a recognized Stellar network passphrase. */
+export function isKnownNetworkPassphrase(passphrase: string): boolean {
+  return Object.prototype.hasOwnProperty.call(KNOWN_PASSPHRASES, passphrase)
+}
+
 export type NetworkCheckResult =
   | { ok: true }
   | { ok: false; reason: string; remediation: string }

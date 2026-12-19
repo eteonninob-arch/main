@@ -323,3 +323,11 @@ pre-registration review step (`openReview` / `EvidenceReviewSnapshot` in
 - **Freshness**: captures `capturedAt`, `chainRecordCreatedAt`, `latestEventAt`, and freshness `state` (`fresh`, `stale`, or `unverified`).
 - **Unresolved checks**: explicitly lists any checks that were not resolved (for example offline mode, missing on-chain record, revoked/expired status, missing backend events, or missing identifiers).
 - **No silent refresh**: opening the preview freezes the reviewed snapshot (`trustContextRefreshedOnExport: false`), and downloading or copying JSON exports that exact snapshot without re-querying the backend or Soroban registry.
+
+## Shared Verification Links
+
+Shareable verification links (`src/verificationShareLink.ts`, `src/hooks/useVerification.ts`, `src/App.tsx`, `src/views/VerifyView.tsx`) carry public registry identifiers only (`videoHash`, `proofId`, `metadataHash`, `network`, `contractId`, optional `transactionRef` and `tier`) under `#verify?p=<base64url(canonical-json)>`:
+
+- **Parse-time validation**: `createVerificationSharePayload`, `decodeVerificationSharePayload`, and `parseVerificationShareLink` validate that `network` is a recognized Stellar network passphrase (`isKnownNetworkPassphrase` in `src/networkGuard.ts`, rejecting unknown passphrases with `INVALID_NETWORK`) and `contractId` is a valid Soroban contract StrKey (`StrKey.isValidContract`, rejecting non-contract or malformed keys with `INVALID_CONTRACT_ID`), in addition to 32-byte hex digest and secret-key checks.
+- **Deployment and record enforcement**: `loadSharedVerification` compares the link's `network` and `contractId` against the configured deployment before querying backend/chain services, and compares `videoHash`, `proofId`, and `metadataHash` against the loaded on-chain and database records.
+- **Distinct fail-closed mismatch state**: when any shared identifier disagrees, `useVerification` sets `status: 'error'` and `errorCode: 'SHARE_LINK_MISMATCH'` (never `'success'`), `VerifyView` renders an alert mismatch banner (`role="alert"`, `data-mismatch="true"`), and `App` surfaces invalid link parse errors directly as an alert banner without invoking verification.
