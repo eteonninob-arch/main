@@ -212,11 +212,31 @@ header:    t=1700000000,v1=279de12b5d5c5157d75c884b6cad8caef222af865638c922969ed
 
 ## Delivery, retries, and backoff
 
-Only a `2xx` response counts as success. Any non-`2xx` status, connection error,
-timeout, or oversized response is a failed attempt. The dispatcher's default
-timeouts are 5 seconds to connect and 10 seconds per read, and it reads at most
-64 KiB of the response body. Return a response promptly and keep the body
-small.
+Only a `2xx` response counts as success. Any non-`2xx` status, redirect
+(`3xx`), blocked destination, connection error, timeout, or oversized response
+is a failed attempt. The dispatcher's default timeouts are 5 seconds to connect
+and 10 seconds per read, and it reads at most 64 KiB of the response body.
+Return a response promptly and keep the body small.
+
+### Destination restrictions and redirects
+
+To protect internal infrastructure and prevent SSRF:
+
+- Only `http` and `https` subscription URLs are permitted; other schemes fail
+  with the stable reason `disallowed_scheme` (or `invalid_destination` for
+  malformed hosts/ports).
+- Before opening a connection, and again at connect time, the dispatcher
+  resolves the destination host and refuses any target that resolves to a
+  loopback, private, link-local, multicast, unspecified, reserved, or
+  non-global address (including IPv4-mapped IPv6 addresses). The TCP socket
+  connects directly to the validated IP (preserving the `Host` header and TLS
+  SNI/certificate verification) so DNS rebinding cannot redirect a delivery to
+  a private address. Blocked targets fail with the stable reason
+  `private_network_blocked` and leave `last_response_code` empty.
+- HTTP redirects (`3xx`) are never followed. A redirect response is treated as
+  a failed delivery, records the received `3xx` status code and the stable
+  reason `redirect_blocked`, and never logs the subscription URL or the
+  `Location` target. Configure subscriptions with their final endpoint URL.
 
 Deliveries are leased before dispatch so multiple workers do not send the same
 row concurrently:

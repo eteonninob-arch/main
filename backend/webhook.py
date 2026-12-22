@@ -15,7 +15,10 @@ from psycopg.types.json import Jsonb
 
 from db import get_connection, database_url
 from fetch_external import (
+    BlockedDestinationError,
     FetchTimeoutError,
+    REASON_REDIRECT_BLOCKED,
+    RedirectBlockedError,
     ResponseTooLargeError,
     safe_urlopen,
 )
@@ -326,16 +329,41 @@ def dispatch_webhook(
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             max_bytes=max_response_bytes,
+            block_private_networks=True,
+            follow_redirects=False,
         )
         status_code = result.status
         if 200 <= status_code < 300:
             success = True
+        elif 300 <= status_code < 400:
+            LOGGER.warning(
+                "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+                delivery["delivery_id"],
+                REASON_REDIRECT_BLOCKED,
+                status_code,
+            )
         else:
             LOGGER.warning(
                 "Webhook delivery %d: non-2xx status %d",
                 delivery["delivery_id"],
                 status_code,
             )
+
+    except RedirectBlockedError as exc:
+        status_code = exc.status_code
+        LOGGER.warning(
+            "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+            delivery["delivery_id"],
+            exc.reason,
+            exc.status_code,
+        )
+
+    except BlockedDestinationError as exc:
+        LOGGER.warning(
+            "Webhook delivery %d: delivery failed (reason=%s)",
+            delivery["delivery_id"],
+            exc.reason,
+        )
 
     except FetchTimeoutError as exc:
         LOGGER.warning(
@@ -353,11 +381,19 @@ def dispatch_webhook(
 
     except urllib.error.HTTPError as exc:
         status_code = exc.code
-        LOGGER.warning(
-            "Webhook delivery %d: HTTP error %d",
-            delivery["delivery_id"],
-            exc.code,
-        )
+        if 300 <= exc.code < 400:
+            LOGGER.warning(
+                "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+                delivery["delivery_id"],
+                REASON_REDIRECT_BLOCKED,
+                exc.code,
+            )
+        else:
+            LOGGER.warning(
+                "Webhook delivery %d: HTTP error %d",
+                delivery["delivery_id"],
+                exc.code,
+            )
 
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning(
