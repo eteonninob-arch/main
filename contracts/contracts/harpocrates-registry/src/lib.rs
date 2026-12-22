@@ -1172,6 +1172,15 @@ pub struct ProofRevoked {
     pub status: u32,
 }
 
+/// Emitted after an explicit, successful administrative proof expiry.
+#[contractevent(topics = ["proof", "expire"])]
+pub struct ProofExpired {
+    #[topic]
+    pub proof_id: BytesN<32>,
+    pub reason_code: u32,
+    pub admin: Address,
+}
+
 #[contractevent(topics = ["issuer", "add"])]
 pub struct IssuerAdded {
     #[topic]
@@ -2452,6 +2461,8 @@ pub enum RegistryError {
     DuplicateSchema = 117,
     /// Schema registration supplied version 0 or an attribute count outside `1..=16`.
     InvalidSchemaParameters = 118,
+    /// A revoked proof cannot transition to expired.
+    ProofAlreadyRevoked = 119,
 }
 
 /// Maximum TTL for an expiring admin role invitation (30 days).
@@ -5713,7 +5724,7 @@ impl HarpocratesRegistry {
 
         let mut record = get_proof_record(&env, &proof_id);
         if record.status == STATUS_REVOKED {
-            panic_with_error!(&env, RegistryError::Unauthorized);
+            panic_with_error!(&env, RegistryError::ProofAlreadyRevoked);
         }
         if record.status == STATUS_EXPIRED {
             panic_with_error!(&env, RegistryError::AlreadyExpired);
@@ -5728,9 +5739,15 @@ impl HarpocratesRegistry {
             &env,
             &proof_id,
             ProofLifecycleAction::Expired as u32,
-            Some(admin),
+            Some(admin.clone()),
             reason_code,
         );
+        ProofExpired {
+            proof_id,
+            reason_code,
+            admin,
+        }
+        .publish(&env);
     }
 
     pub fn correct_proof(

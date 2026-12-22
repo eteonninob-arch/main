@@ -180,11 +180,12 @@ def test_session_lifecycle_and_limits():
     out4 = guard.verify_and_record("nonce-4", session_tag=session, now_epoch=now + 30.0)
     assert out4 == SessionReplayOutcome.SESSION_TOO_LONG
 
-    # Stats reflect processed events
+    # Stats reflect accepted events only; the rejected fourth event
+    # recorded no nonce and did not move the session count
     st = guard.stats()
     assert st["session_count"] == 1
-    assert st["nonce_count"] == 4
-    assert st["total_processed"] == 4
+    assert st["nonce_count"] == 3
+    assert st["total_processed"] == 3
 
 
 def test_session_tag_oversized():
@@ -507,3 +508,67 @@ def test_per_session_quota_configured_via_analytics_config_and_engine(monkeypatc
     assert engine.replay_guard is not None
     assert engine.replay_guard.max_nonces == 64
     assert engine.replay_guard.max_nonces_per_session == 4
+
+
+def test_rejected_session_too_long_event_does_not_consume_nonce():
+    guard = SessionReplayGuard(
+        max_replay_window=600.0,
+        nonce_ttl=1000.0,
+        max_session_events=2,
+        max_nonces_per_session=2,
+    )
+    now = 10_000.0
+    session = "sess-full"
+
+    assert guard.verify_and_record("nonce-1", session_tag=session, now_epoch=now) == SessionReplayOutcome.NEW
+    assert guard.verify_and_record("nonce-2", session_tag=session, now_epoch=now + 1.0) == SessionReplayOutcome.NEW
+
+    # The session is at its event limit, so this event is rejected.
+    assert (
+        guard.verify_and_record("retry-nonce", session_tag=session, now_epoch=now + 2.0)
+        == SessionReplayOutcome.SESSION_TOO_LONG
+    )
+
+    # The rejection recorded nothing: the nonce is not stored, the
+    # session count did not move, and the oldest accepted nonce was
+    # not evicted to make room for an event that never landed.
+    assert "retry-nonce" not in guard._nonces
+    assert guard.stats()["nonce_count"] == 2
+    assert guard.stats()["total_processed"] == 2
+    assert guard.verify_and_record("nonce-1", session_tag=session, now_epoch=now + 3.0) == SessionReplayOutcome.DUPLICATE
+
+    # A legitimate retry of the same nonce on a session that can
+    # accept it succeeds, and only then does it read as a duplicate.
+    assert guard.verify_and_record("retry-nonce", session_tag="sess-fresh", now_epoch=now + 4.0) == SessionReplayOutcome.NEW
+    assert guard.verify_and_record("retry-nonce", session_tag="sess-fresh", now_epoch=now + 5.0) == SessionReplayOutcome.DUPLICATE
+
+
+def test_rejected_expired_session_event_does_not_consume_nonce():
+    guard = SessionReplayGuard(max_replay_window=100.0, nonce_ttl=1000.0)
+    now = 20_000.0
+    session = "sess-stale"
+
+    assert guard.verify_and_record("nonce-1", session_tag=session, now_epoch=now) == SessionReplayOutcome.NEW
+
+    # Age the session past the replay window. Pruning normally clears
+    # a session this old, but the prune cap can leave one behind, so
+    # disable it here the same way the expired outcome test above does.
+    guard._session_timestamps[session] = now - 150.0
+    original_prune = guard._prune
+    guard._prune = lambda *args, **kwargs: None
+    try:
+        assert (
+            guard.verify_and_record("retry-nonce", session_tag=session, now_epoch=now)
+            == SessionReplayOutcome.EXPIRED
+        )
+        assert "retry-nonce" not in guard._nonces
+        assert guard.stats()["nonce_count"] == 1
+        assert guard.stats()["total_processed"] == 1
+
+        # Accepted nonces keep their duplicate detection, and the
+        # rejected nonce still works where the session is valid.
+        assert guard.verify_and_record("nonce-1", session_tag=session, now_epoch=now) == SessionReplayOutcome.DUPLICATE
+        assert guard.verify_and_record("retry-nonce", session_tag="sess-fresh", now_epoch=now) == SessionReplayOutcome.NEW
+        assert guard.verify_and_record("retry-nonce", session_tag="sess-fresh", now_epoch=now) == SessionReplayOutcome.DUPLICATE
+    finally:
+        guard._prune = original_prune

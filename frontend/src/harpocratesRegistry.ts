@@ -100,6 +100,52 @@ function resolveStatus(
 
 const STELLAR_ADDRESS = /^[GC][A-Z2-7]{55}$/
 
+/**
+ * Typed error thrown when a decoded `get_verifier_state` record fails
+ * validation. Callers can catch this to distinguish a malformed registry
+ * read from a transient RPC failure.
+ */
+export class VerifierStateError extends Error {
+  readonly field: string
+  readonly value: unknown
+
+  constructor(field: string, reason: string, value: unknown) {
+    super(`Invalid verifier state field '${field}': ${reason}`)
+    this.name = 'VerifierStateError'
+    this.field = field
+    this.value = value
+  }
+}
+
+/**
+ * Require a ledger/window field to be a non-negative integer, returning its
+ * canonical string form. Throws `VerifierStateError` when the field is
+ * missing, non-integral, negative, or non-finite.
+ */
+function requireNonNegativeInteger(value: unknown, field: string): string {
+  if (value === null || value === undefined) {
+    throw new VerifierStateError(field, 'must be a non-negative integer', value)
+  }
+  const n = Number(value)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+    throw new VerifierStateError(field, 'must be a non-negative integer', value)
+  }
+  return String(n)
+}
+
+/**
+ * Require a verifier slot to be a valid Stellar address or absent.
+ * Returns `null` for absent slots; throws `VerifierStateError` otherwise.
+ */
+function requireStellarAddressOrAbsent(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) return null
+  const address = String(value)
+  if (!STELLAR_ADDRESS.test(address)) {
+    throw new VerifierStateError(field, 'must be a valid Stellar address or absent', value)
+  }
+  return address
+}
+
 function normalizeGrantor(input: RegisterProofInput): string | undefined {
   const grantor = input.grantor?.trim()
   if (!grantor) return undefined
@@ -1064,14 +1110,31 @@ export async function getVerifierState(
   const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
   if (!native) return null
 
+  // A restore-required simulation means the read could not be served from
+  // the current ledger state. Surface it as a distinct state instead of
+  // decoding partial data as if it were a normal read.
+  if (rpc.Api.isSimulationRestore(simulation)) {
+    return {
+      activeVerifier: null,
+      pendingVerifier: null,
+      previousVerifier: null,
+      activationLedger: '0',
+      overlapWindow: '0',
+      rollbackWindow: '0',
+      rollbackWindowEnd: '0',
+      restoreRequired: true,
+    }
+  }
+
   return {
-    activeVerifier: native.active_verifier ? String(native.active_verifier) : null,
-    pendingVerifier: native.pending_verifier ? String(native.pending_verifier) : null,
-    previousVerifier: native.previous_verifier ? String(native.previous_verifier) : null,
-    activationLedger: String(native.activation_ledger),
-    overlapWindow: String(native.overlap_window),
-    rollbackWindow: String(native.rollback_window),
-    rollbackWindowEnd: String(native.rollback_window_end),
+    activeVerifier: requireStellarAddressOrAbsent(native.active_verifier, 'active_verifier'),
+    pendingVerifier: requireStellarAddressOrAbsent(native.pending_verifier, 'pending_verifier'),
+    previousVerifier: requireStellarAddressOrAbsent(native.previous_verifier, 'previous_verifier'),
+    activationLedger: requireNonNegativeInteger(native.activation_ledger, 'activation_ledger'),
+    overlapWindow: requireNonNegativeInteger(native.overlap_window, 'overlap_window'),
+    rollbackWindow: requireNonNegativeInteger(native.rollback_window, 'rollback_window'),
+    rollbackWindowEnd: requireNonNegativeInteger(native.rollback_window_end, 'rollback_window_end'),
+    restoreRequired: false,
   }
 }
 

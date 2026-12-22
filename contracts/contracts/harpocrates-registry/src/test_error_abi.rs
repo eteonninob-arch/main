@@ -178,6 +178,7 @@ fn canonical_name(err: RegistryError) -> &'static str {
         RegistryError::RoleInvitationExpired => "RoleInvitationExpired",
         RegistryError::DuplicateSchema => "DuplicateSchema",
         RegistryError::InvalidSchemaParameters => "InvalidSchemaParameters",
+        RegistryError::ProofAlreadyRevoked => "ProofAlreadyRevoked",
     }
 }
 
@@ -303,6 +304,7 @@ const ALL_VARIANTS: &[RegistryError] = &[
     RegistryError::RoleInvitationExpired,
     RegistryError::DuplicateSchema,
     RegistryError::InvalidSchemaParameters,
+    RegistryError::ProofAlreadyRevoked,
 ];
 
 #[cfg(test)]

@@ -632,7 +632,7 @@ class TestStdinProverSecrets:
                 fields = " ".join(f"Field({i + 1})" for i in range(16))
                 return subprocess.CompletedProcess(cmd, 0, stdout=fields + "\n", stderr="")
             if cmd[:2] == ["bb", "prove"]:
-                target = tmp_path / "zk" / "noir" / circuit / "target"
+                target = Path(kwargs["cwd"]) / "target"
                 target.mkdir(parents=True, exist_ok=True)
                 (target / "proof").write_bytes(b"\xde\xad\xbe\xef")
                 (target / "public_inputs").write_bytes(b"\xca\xfe")
@@ -787,3 +787,116 @@ class TestStdinProverSecrets:
             "credential_secret": "111222333",
             "nullifier_secret": "444555666",
         }
+
+# ==============================================================================
+# Per-request proof workspace isolation and cleanup (#1771)
+# ==============================================================================
+
+
+def _proof_toolchain() -> bc.ToolchainInfo:
+    return bc.ToolchainInfo(
+        expected_nargo="1.0.0-beta.9",
+        expected_bb="0.87.0",
+        actual_nargo="1.0.0-beta.9",
+        actual_bb="0.87.0",
+        proving_scheme="ultra_honk",
+        oracle_hash="keccak",
+    )
+
+
+def _proof_runner(workdirs: list[str], helper_fields: int = 2, fail_on: str | None = None):
+    def fake_runner(cmd, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        workdirs.append(str(cwd))
+        if fail_on and fail_on in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="synthetic failure")
+        if cmd[:3] == ["nargo", "execute", "generated_helper"]:
+            fields = "".join(f"Field({index + 1})\\n" for index in range(helper_fields))
+            return subprocess.CompletedProcess(cmd, 0, stdout=fields, stderr="")
+        if cmd[:3] == ["nargo", "execute", "witness"]:
+            target = cwd / "target"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "witness.gz").write_bytes(b"private witness")
+        if cmd[:2] == ["bb", "prove"]:
+            target = cwd / "target"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "proof").write_bytes(b"public proof")
+            (target / "public_inputs").write_bytes(b"public inputs")
+            (target / "vk").write_bytes(b"verification key")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    return fake_runner
+
+
+def _make_circuit_sources(root: Path, *names: str) -> None:
+    for name in names:
+        circuit = root / "zk" / "noir" / name
+        circuit.mkdir(parents=True, exist_ok=True)
+        (circuit / "Nargo.toml").write_text("[package]\\nname = \"" + name + "\"\\n", encoding="utf-8")
+
+
+class TestPrivateProofWorkspaces:
+    def test_silent_witness_uses_private_workspace_and_cleans_up(self, tmp_path: Path):
+        _make_circuit_sources(tmp_path, "silent_witness_helper", "silent_witness")
+        original_helper = tmp_path / "zk/noir/silent_witness_helper"
+        original_circuit = tmp_path / "zk/noir/silent_witness"
+        output = tmp_path / "proof-output"
+        workdirs: list[str] = []
+
+        result = bc._generate_silent_witness(
+            "ab" * 32, "12345", "67890", str(output), _proof_toolchain(),
+            repo_root=tmp_path, runner=_proof_runner(workdirs),
+        )
+
+        assert result == bc.EXIT_OK
+        assert (output / "proof").read_bytes() == b"public proof"
+        assert (output / "public_inputs").read_bytes() == b"public inputs"
+        assert not (original_helper / "Prover.toml").exists()
+        assert not (original_circuit / "Prover.toml").exists()
+        assert workdirs and all(str(tmp_path) not in path for path in workdirs)
+        assert all(not Path(path).exists() for path in workdirs)
+
+    def test_silent_witness_failure_still_removes_private_workspace(self, tmp_path: Path):
+        _make_circuit_sources(tmp_path, "silent_witness_helper", "silent_witness")
+        workdirs: list[str] = []
+        with pytest.raises(bc.BuildError, match="execution failed"):
+            bc._generate_silent_witness(
+                "cd" * 32, "12345", "67890", str(tmp_path / "output"),
+                _proof_toolchain(), repo_root=tmp_path,
+                runner=_proof_runner(workdirs, fail_on="generated_helper"),
+            )
+        assert workdirs
+        assert all(not Path(path).exists() for path in workdirs)
+        assert not (tmp_path / "zk/noir/silent_witness_helper/Prover.toml").exists()
+        assert not (tmp_path / "zk/noir/silent_witness/Prover.toml").exists()
+
+    def test_aggregator_uses_private_workspace_and_cleans_up(self, tmp_path: Path, capsys):
+        _make_circuit_sources(
+            tmp_path, "silent_witness_aggregator_helper", "silent_witness_aggregator"
+        )
+        output = tmp_path / "aggregate-output"
+        workdirs: list[str] = []
+        result = bc._generate_aggregator(
+            ["ef" * 32, "01" * 32], "12345", "67890", str(output),
+            _proof_toolchain(), repo_root=tmp_path,
+            runner=_proof_runner(workdirs, helper_fields=16),
+        )
+        assert result == bc.EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["type"] == "aggregated_batch"
+        assert (output / "proof").read_bytes() == b"public proof"
+        assert not (tmp_path / "zk/noir/silent_witness_aggregator_helper/Prover.toml").exists()
+        assert not (tmp_path / "zk/noir/silent_witness_aggregator/Prover.toml").exists()
+        assert workdirs and all(not Path(path).exists() for path in workdirs)
+
+    def test_generic_circuit_uses_private_workspace_and_cleans_up(self, tmp_path: Path):
+        _make_circuit_sources(tmp_path, "sample_circuit")
+        output = tmp_path / "generic-output"
+        workdirs: list[str] = []
+        result = bc._generate_generic_circuit(
+            "sample_circuit", str(output), _proof_toolchain(),
+            repo_root=tmp_path, runner=_proof_runner(workdirs),
+        )
+        assert result == bc.EXIT_OK
+        assert (output / "proof").read_bytes() == b"public proof"
+        assert workdirs and all(not Path(path).exists() for path in workdirs)
+        assert not (tmp_path / "zk/noir/sample_circuit/Prover.toml").exists()

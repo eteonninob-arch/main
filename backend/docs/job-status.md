@@ -33,6 +33,28 @@ Phases reported today:
 - `silent_witness`: `generating_proof` (the proof runs as one external command, so
   only the phase name is reported).
 
+### Embed progress from the isolated stego pool
+
+`embed` jobs run in the same resource-limited process pool as synchronous
+embeds (`STEGO_MEMORY_LIMIT_BYTES`, `STEGO_CPU_LIMIT_SECONDS`,
+`STEGO_POOL_MAX_WORKERS`). The pool child relays `(frames_done, frames_total)`
+after each frame through a bounded queue (`STEGO_PROGRESS_QUEUE_SIZE`, default
+64), and the worker process drains it and reports progress with the job's claim
+generation:
+
+- The child never blocks on the queue: when it is full the update is dropped,
+  and a later frame supersedes it. The last frame count is returned with the
+  result, so the final `percent` is still reported.
+- Progress is delivered in order and only when `frames_done` grows, and all of
+  it is delivered before `embed_metadata` returns.
+- A pool child killed by its limits (`BrokenProcessPool`) or a `MemoryError`
+  raises `StegoLimitExceededError`, the same error as synchronous embeds; the
+  broken pool is replaced on the next call. Pool children reset `SIGTERM` to
+  the default, so the worker's own shutdown handler cannot keep a broken pool
+  from being torn down.
+- An exception from the progress callback is raised once the child has
+  finished writing.
+
 Processors call `db.report_job_progress(job_id, phase, percent, stage_revision=...)`
 as often as they like; the value is stored at most once per second per job
 (`JOB_PROGRESS_MIN_INTERVAL_SECONDS`), and only while the job is `running`.

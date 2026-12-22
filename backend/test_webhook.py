@@ -1,6 +1,9 @@
 import hashlib
 import hmac
 import json
+import logging
+import threading
+import time
 import urllib.error
 from pathlib import Path
 from unittest import mock
@@ -9,12 +12,19 @@ import pytest
 
 from fetch_external import FetchResult
 from webhook import (
+    DEAD_LETTER_LIST_MAX_LIMIT,
+    DEAD_LETTER_REQUEUE_MAX_BATCH,
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
+    RETRY_JITTER_FRACTION,
+    WebhookWorker,
     compute_lease_duration,
+    compute_retry_delay,
     dispatch_webhook,
     lease_deliveries,
+    list_dead_lettered_deliveries,
     queue_webhook_deliveries,
+    requeue_dead_lettered_deliveries,
     sign_payload,
     update_delivery_status,
     validate_event_types,

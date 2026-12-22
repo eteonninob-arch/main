@@ -208,3 +208,91 @@ class TestBlobStoreProtectedPathAliasing:
 
         with pytest.raises(ValueError, match="parent of a protected path"):
             assert_safe_destination(protected_dir, protected)
+
+
+class TestBlobStoreSubpathCollection:
+    """Verify collect_unreferenced walks permitted sub-paths without following symlinks."""
+
+    def test_collect_unreferenced_includes_subpath_blobs(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path / "blobs")
+        root_keep = store.write("keep.bin", b"root-keep")
+        root_orphan = store.write("orphan.bin", b"root-orphan")
+        sub_keep = store.write("tenant-a/keep.bin", b"sub-keep")
+        sub_orphan = store.write("tenant-a/orphan.bin", b"sub-orphan")
+        nested_orphan = store.write("tenant-b/2026/orphan.bin", b"nested-orphan")
+
+        unreferenced = store.collect_unreferenced({"keep.bin", "tenant-a/keep.bin"})
+
+        assert unreferenced == sorted([root_orphan, sub_orphan, nested_orphan])
+        assert root_keep not in unreferenced
+        assert sub_keep not in unreferenced
+
+    def test_collect_unreferenced_normalizes_backslash_references(self, tmp_path: Path) -> None:
+        store = _make_store(tmp_path / "blobs")
+        store.write("sub/referenced.bin", b"keep")
+        orphan = store.write("sub/unreferenced.bin", b"drop")
+
+        unreferenced = store.collect_unreferenced({"sub\\referenced.bin"})
+
+        assert unreferenced == [orphan]
+
+    def test_collect_unreferenced_never_follows_symlinked_dir_outside_root(
+        self, tmp_path: Path
+    ) -> None:
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "secret.bin"
+        outside_file.write_bytes(b"synthetic-outside")
+
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        in_root = store.write("sub/local.bin", b"synthetic-local")
+
+        _create_symlink_or_skip(root / "escape_dir", outside_dir, target_is_directory=True)
+
+        unreferenced = store.collect_unreferenced(set())
+
+        assert unreferenced == [in_root]
+        assert outside_file.resolve() not in unreferenced
+
+    def test_collect_unreferenced_never_follows_symlinked_file_outside_root(
+        self, tmp_path: Path
+    ) -> None:
+        outside_file = tmp_path / "outside_secret.bin"
+        outside_file.write_bytes(b"synthetic-outside")
+
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        in_root = store.write("sub/local.bin", b"synthetic-local")
+
+        _create_symlink_or_skip(root / "escape.bin", outside_file)
+        _create_symlink_or_skip(root / "sub" / "nested_escape.bin", outside_file)
+
+        unreferenced = store.collect_unreferenced(set())
+
+        assert unreferenced == [in_root]
+        assert outside_file.resolve() not in unreferenced
+
+    def test_collect_unreferenced_skips_symlink_flagged_entries(self, tmp_path: Path) -> None:
+        """Exercise symlink guards even on hosts where OS symlink creation is restricted."""
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        real_blob = store.write("sub/real.bin", b"real")
+        flagged_file = store.write("sub/link.bin", b"flagged-file")
+        store.write("linked_dir/inside.bin", b"inside-linked-dir")
+        flagged_dir = (root / "linked_dir").resolve()
+
+        original_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(path: Path) -> bool:
+            resolved = path.resolve()
+            if resolved in {flagged_file, flagged_dir}:
+                return True
+            return original_is_symlink(path)
+
+        with patch.object(Path, "is_symlink", fake_is_symlink):
+            unreferenced = store.collect_unreferenced(set())
+
+        assert unreferenced == [real_blob]
+
+

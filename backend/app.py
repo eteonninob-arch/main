@@ -739,15 +739,20 @@ def create_app() -> Flask:
             # REGISTER_API_KEY_PREVIOUS has its own optional expiry.
             expires = config.register_api_key_expires
             primary_expired = expires is not None and now >= expires
+            entry_expired = (
+                principal is not None
+                and principal.expires_at is not None
+                and now >= principal.expires_at
+            )
             previous_expires = config.register_api_key_previous_expires
-            if primary_expired:
+            if primary_expired or entry_expired:
                 principal = None
             if principal is None and previous_principal is not None and (
                 previous_expires is None or now < previous_expires
             ):
                 principal = previous_principal
             if principal is None:
-                if primary_expired:
+                if primary_expired or entry_expired:
                     return reject(register_auth.REASON_EXPIRED, "API key has expired")
                 return reject(register_auth.REASON_INVALID, "Invalid API key")
 
@@ -2268,11 +2273,18 @@ def create_app() -> Flask:
             )
 
         verifier_scope = payload.get("verifierScope", "0")
-        if not is_field_decimal(verifier_scope):
+        if verifier_scope != "0" and not is_field_decimal(verifier_scope):
             return jsonify({"error": "verifierScope must be a decimal field string"}), 400
         epoch = payload.get("epoch", 0)
-        if not isinstance(epoch, int) or epoch < 0:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             return jsonify({"error": "epoch must be a non-negative integer"}), 400
+
+        if generate_silent_witness is None:
+            return error_response(
+                code=INTERNAL_ERROR,
+                message="Noir proof generator is unavailable",
+                status=500,
+            )
 
         try:
             proof = generate_silent_witness(
@@ -2281,6 +2293,12 @@ def create_app() -> Flask:
                 nullifier_secret,
                 verifier_scope,
                 epoch,
+            )
+        except ValueError:
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="invalid Noir prover inputs",
+                status=400,
             )
         except RuntimeError as exc:
             app.logger.error("Noir proof generation failed: %s", exc, exc_info=True)
@@ -2434,7 +2452,12 @@ def create_app() -> Flask:
                 nullifier_secret,
             )
         except (ValueError, RuntimeError) as exc:
-            return jsonify({"error": str(exc)}), 500
+            app.logger.error("Noir aggregate proof generation failed: %s", exc, exc_info=True)
+            return error_response(
+                code=INTERNAL_ERROR,
+                message="Noir aggregate proof generation failed",
+                status=500,
+            )
 
         return jsonify({"ok": True, "proof": proof})
 

@@ -1,5 +1,6 @@
 import type { IdentityTier } from './metadata.js'
 import { ALLOWED_TIERS } from './metadata.js'
+import { canonicalJson } from './hashing.js'
 
 /**
  * Portable, versioned proof manifest matching the frontend `ProofManifest` type.
@@ -121,11 +122,12 @@ function sortKeys(value: unknown): any {
 /**
  * Serialise a proof manifest to a deterministic JSON string.
  *
- * Keys are sorted alphabetically so the output is stable across runs and
- * engines, which is critical for downstream hash verification.
+ * Uses the shared canonical JSON encoding (recursive key sorting, ASCII
+ * escaping, digest folding and non-finite rejection) pinned by
+ * `devx/fixtures/canonical-json/vectors.json`.
  */
 export function serializeManifest(manifest: ProofManifest): string {
-  return JSON.stringify(manifest, Object.keys(manifest).sort())
+  return canonicalJson(manifest)
 }
 
 export const MAX_MANIFEST_BYTES = 1024 * 1024

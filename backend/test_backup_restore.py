@@ -385,5 +385,219 @@ class TestRetention(unittest.TestCase):
         self.assertIn("Invalid retention days", env_result.stderr)
 
 
+class TestEncryptionMaterialFailClosed(unittest.TestCase):
+    """backup.sh refuses to run without encryption material (#1778)."""
+
+    def setUp(self) -> None:
+        import shutil
+
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="harpocrates-test-failclosed-"))
+        self.output_dir = self.temp_dir / "out"
+        # gpg-agent's socket lives in GNUPGHOME and Unix socket paths are
+        # limited to ~104 bytes, which deep per-user temp dirs (macOS) exceed.
+        short_tmp = "/tmp" if os.path.isdir("/tmp") else None
+        self.gnupg_home = Path(tempfile.mkdtemp(prefix="hgpg-", dir=short_tmp))
+        self.gnupg_home.chmod(0o700)
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.backup_script = (self.repo_root / "scripts" / "backup.sh").as_posix()
+        self.bash = TestRetention._find_bash()
+        self.gpg = shutil.which("gpg")
+
+    def tearDown(self) -> None:
+        import shutil
+        import subprocess
+
+        gpgconf = shutil.which("gpgconf")
+        if gpgconf:
+            subprocess.run(
+                [gpgconf, "--kill", "gpg-agent"],
+                capture_output=True,
+                env=self._env(),
+                timeout=10,
+            )
+        shutil.rmtree(self.gnupg_home, ignore_errors=True)
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _require_gpg(self) -> str:
+        if not self.gpg:
+            self.skipTest("gpg is not available in this environment")
+        return self.gpg
+
+    def _env(self, **overrides: str) -> dict:
+        env = os.environ.copy()
+        for name in (
+            "GPG_RECIPIENT",
+            "BACKUP_ENCRYPTION_KEY",
+            "BACKUP_ENCRYPTION_KEY_FILE",
+            "OUTPUT_DIR",
+            "BACKUP_OUTPUT_DIR",
+            "RETENTION_DAYS",
+        ):
+            env.pop(name, None)
+        env["GNUPGHOME"] = str(self.gnupg_home)
+        env.update(overrides)
+        return env
+
+    def _run(self, *args: str, **env: str) -> "subprocess.CompletedProcess[str]":
+        import subprocess
+
+        return subprocess.run(
+            [self.bash, self.backup_script, "--output-dir", self.output_dir.as_posix(), *args],
+            capture_output=True,
+            text=True,
+            env=self._env(**env),
+            timeout=120,
+        )
+
+    def _output_files(self) -> list:
+        if not self.output_dir.exists():
+            return []
+        return sorted(p.relative_to(self.output_dir).as_posix() for p in self.output_dir.rglob("*"))
+
+    def _write_key_file(self, content: str) -> Path:
+        key_file = self.temp_dir / "backup.key"
+        key_file.write_text(content)
+        key_file.chmod(0o600)
+        return key_file
+
+    def _decrypt_with_key_file(self, encrypted: Path, key_file: Path) -> list:
+        import subprocess
+        import tarfile
+
+        decrypted = self.temp_dir / "restored.tar.gz"
+        result = subprocess.run(
+            [
+                self._require_gpg(), "--batch", "--yes",
+                "--pinentry-mode", "loopback",
+                "--passphrase-file", str(key_file),
+                "--output", str(decrypted),
+                "--decrypt", str(encrypted),
+            ],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(decrypted) as archive:
+            return archive.getnames()
+
+    def test_no_encryption_material_exits_before_archiving(self) -> None:
+        """No recipient and no key: non-zero exit, nothing written, no key printed."""
+        result = self._run()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No encryption material configured", result.stderr)
+        self.assertNotIn("Starting encrypted backup", result.stdout)
+        self.assertNotIn("SAVE THIS KEY", result.stdout + result.stderr)
+        self.assertEqual(self._output_files(), [])
+
+    def test_missing_or_empty_key_file_exits_before_archiving(self) -> None:
+        """A key file that does not exist or is empty is rejected up front."""
+        empty = self._write_key_file("")
+        missing = self.temp_dir / "does-not-exist.key"
+        for key_file, message in ((missing, "missing or not readable"), (empty, "is empty")):
+            with self.subTest(key_file=key_file.name):
+                result = self._run("--encryption-key-file", key_file.as_posix())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self._output_files(), [])
+
+    def test_key_and_key_file_together_are_rejected(self) -> None:
+        """Configuring both symmetric sources is ambiguous and fails closed."""
+        key_file = self._write_key_file("file-secret-1778\n")
+        result = self._run(
+            "--encryption-key-file", key_file.as_posix(),
+            BACKUP_ENCRYPTION_KEY="env-secret-1778",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("configure only one", result.stderr)
+        self.assertNotIn("env-secret-1778", result.stdout + result.stderr)
+        self.assertEqual(self._output_files(), [])
+
+    def test_key_file_flag_round_trips_without_leaking_key(self) -> None:
+        """--encryption-key-file produces a backup that decrypts with the same file."""
+        self._require_gpg()
+        secret = "file-secret-1778-roundtrip"
+        key_file = self._write_key_file(secret + "\n")
+
+        result = self._run("--encryption-key-file", key_file.as_posix())
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        encrypted = Path(result.stdout.strip().splitlines()[-1])
+        self.assertTrue(encrypted.name.endswith(".tar.gz.gpg"))
+        self.assertEqual(self._output_files(), [encrypted.name])
+        names = self._decrypt_with_key_file(encrypted, key_file)
+        self.assertTrue(any(n.endswith("/manifest.json") for n in names), names)
+
+    def test_key_file_env_var_round_trips(self) -> None:
+        """BACKUP_ENCRYPTION_KEY_FILE is honoured like the flag."""
+        self._require_gpg()
+        key_file = self._write_key_file("env-file-secret-1778\n")
+
+        result = self._run(BACKUP_ENCRYPTION_KEY_FILE=key_file.as_posix())
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        encrypted = Path(result.stdout.strip().splitlines()[-1])
+        names = self._decrypt_with_key_file(encrypted, key_file)
+        self.assertTrue(any(n.endswith("/manifest.json") for n in names), names)
+
+    def test_env_key_still_supported(self) -> None:
+        """BACKUP_ENCRYPTION_KEY keeps working and is not echoed."""
+        self._require_gpg()
+        secret = "env-secret-1778-compat"
+
+        result = self._run(BACKUP_ENCRYPTION_KEY=secret)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        encrypted = Path(result.stdout.strip().splitlines()[-1])
+        names = self._decrypt_with_key_file(encrypted, self._write_key_file(secret + "\n"))
+        self.assertTrue(any(n.endswith("/manifest.json") for n in names), names)
+
+    def test_deprecated_key_flag_warns_without_echoing_key(self) -> None:
+        """--encryption-key still works but warns and never prints the key."""
+        self._require_gpg()
+        secret = "flag-secret-1778-deprecated"
+
+        result = self._run("--encryption-key", secret)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--encryption-key is deprecated", result.stderr)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_gpg_recipient_path_unchanged(self) -> None:
+        """Recipient encryption still works with no symmetric key configured."""
+        import subprocess
+
+        gpg = self._require_gpg()
+        recipient = "backup-1778@harpocrates.test"
+        gen = subprocess.run(
+            [gpg, "--batch", "--passphrase", "", "--quick-gen-key", recipient, "default", "default", "never"],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=60,
+        )
+        if gen.returncode != 0:
+            self.skipTest(f"could not generate an ephemeral gpg key: {gen.stderr}")
+
+        result = self._run("--gpg-recipient", recipient)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Encrypted with GPG recipient", result.stdout)
+        encrypted = Path(result.stdout.strip().splitlines()[-1])
+        decrypted = self.temp_dir / "restored.tar.gz"
+        dec = subprocess.run(
+            [gpg, "--batch", "--yes", "--output", str(decrypted), "--decrypt", str(encrypted)],
+            capture_output=True,
+            text=True,
+            env=self._env(),
+            timeout=60,
+        )
+        self.assertEqual(dec.returncode, 0, dec.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

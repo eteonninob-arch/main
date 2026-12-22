@@ -159,6 +159,14 @@ class SessionReplayGuard:
                 session_len = len(session_tag.encode("utf-8"))
                 if session_len > self.max_nonce_length * 2:
                     return SessionReplayOutcome.SESSION_TOO_LONG
+                # Check the session before recording anything, so a
+                # rejected event does not consume its nonce and a
+                # legitimate retry is not reported as a duplicate.
+                started = self._session_timestamps.get(session_tag, now)
+                if now - started > self.max_replay_window:
+                    return SessionReplayOutcome.EXPIRED
+                if self._session_counts.get(session_tag, 0) >= self.max_session_events:
+                    return SessionReplayOutcome.SESSION_TOO_LONG
                 self._evict_session_overflow(session_tag)
             if len(self._nonces) >= self.max_nonces:
                 return SessionReplayOutcome.STORAGE_FULL
@@ -173,13 +181,7 @@ class SessionReplayGuard:
                 if session_tag not in self._session_timestamps:
                     self._session_timestamps[session_tag] = now
                     self._session_counts[session_tag] = 0
-                age = now - self._session_timestamps[session_tag]
-                if age > self.max_replay_window:
-                    return SessionReplayOutcome.EXPIRED
-                count = self._session_counts[session_tag] + 1
-                self._session_counts[session_tag] = count
-                if count > self.max_session_events:
-                    return SessionReplayOutcome.SESSION_TOO_LONG
+                self._session_counts[session_tag] += 1
             return SessionReplayOutcome.NEW
 
     def is_valid_outcome(self, outcome: str | str) -> bool:

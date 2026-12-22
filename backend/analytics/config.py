@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -87,11 +91,11 @@ class SamplingConfig:
     )
 
     def __post_init__(self) -> None:
-        if not (0.0 <= self.default_rate <= 1.0):
-            raise ValueError(f"SamplingConfig.default_rate must be in [0,1], got {self.default_rate}")
+        if not math.isfinite(self.default_rate) or not (0.0 <= self.default_rate <= 1.0):
+            raise ValueError(f"SamplingConfig.default_rate must be finite and in [0,1], got {self.default_rate}")
         for key, value in self.allowlist_overrides.items():
-            if not (0.0 <= value <= 1.0):
-                raise ValueError(f"SamplingConfig.allowlist_overrides['{key}'] must be in [0,1], got {value}")
+            if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValueError(f"SamplingConfig.allowlist_overrides['{key}'] must be finite and in [0,1], got {value}")
 
 
 @dataclass
@@ -203,13 +207,16 @@ def _safe_int(value: Optional[str], default: int) -> int:
         return default
 
 
-def _safe_float(value: Optional[str], default: float) -> float:
+def _safe_float(value: Optional[str], default: Optional[float]) -> Optional[float]:
     if value is None:
         return default
     try:
-        return float(value)
+        parsed = float(value)
     except (ValueError, TypeError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _safe_bool(value: Optional[str], default: bool) -> bool:
@@ -227,6 +234,8 @@ def _clamp(value: int, min_val: int, max_val: Optional[int] = None) -> int:
 
 
 def _clamp_float(value: float, min_val: float, max_val: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"value must be finite, got {value}")
     if value < min_val:
         return min_val
     if value > max_val:
@@ -261,9 +270,17 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
     if raw_max_nonces_per_session is not None:
         config.limits.max_nonces_per_session = _clamp(raw_max_nonces_per_session, 1)
 
-    raw_sampling_rate = _safe_float(os.getenv("ANALYTICS_SAMPLING_RATE"), None)
-    if raw_sampling_rate is not None:
-        config.sampling.default_rate = _clamp_float(raw_sampling_rate, 0.0, 1.0)
+    env_sampling_rate = os.getenv("ANALYTICS_SAMPLING_RATE")
+    if env_sampling_rate is not None and env_sampling_rate.strip() != "":
+        raw_sampling_rate = _safe_float(env_sampling_rate, None)
+        if raw_sampling_rate is not None:
+            config.sampling.default_rate = _clamp_float(raw_sampling_rate, 0.0, 1.0)
+        else:
+            logger.warning(
+                "Invalid ANALYTICS_SAMPLING_RATE configuration (expected finite float in [0.0, 1.0]); "
+                "falling back to default_rate=%.1f",
+                config.sampling.default_rate,
+            )
 
     raw_consent_enabled = os.getenv("ANALYTICS_CONSENT_ENABLED")
     if raw_consent_enabled is not None:
@@ -316,6 +333,7 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
             for k, v in value.items():
                 if hasattr(config.sampling, k):
                     setattr(config.sampling, k, v)
+            config.sampling.__post_init__()
         elif key == "export" and isinstance(value, dict):
             for k, v in value.items():
                 if hasattr(config.export, k):

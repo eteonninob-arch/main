@@ -14,6 +14,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   checkNetworkMatch,
+  isKnownNetworkPassphrase,
   networkName,
   assertNetworkMatch,
   NetworkMismatchError,
@@ -85,6 +86,20 @@ describe('networkName', () => {
   it('returns "Custom network" when an unknown passphrase is empty or control-only', () => {
     expect(networkName('')).toBe('Custom network')
     expect(networkName(' \t\n\r ')).toBe('Custom network')
+  })
+})
+
+describe('isKnownNetworkPassphrase', () => {
+  it('accepts all known Stellar network passphrases', () => {
+    for (const passphrase of [TESTNET, MAINNET, FUTURENET, SANDBOX, STANDALONE]) {
+      expect(isKnownNetworkPassphrase(passphrase)).toBe(true)
+    }
+  })
+
+  it('rejects unknown passphrases and Object.prototype keys', () => {
+    expect(isKnownNetworkPassphrase(UNKNOWN)).toBe(false)
+    expect(isKnownNetworkPassphrase('')).toBe(false)
+    expect(isKnownNetworkPassphrase('toString')).toBe(false)
   })
 })
 

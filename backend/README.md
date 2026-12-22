@@ -52,6 +52,18 @@ the hash recomputed now. Recompute it from the lowercased statement.
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.
 
+### Probed video frame-buffer budget
+
+Before decoding or allocating raw RGB24 frame buffers, `_probe_video` validates
+the container's reported `width` and `height` against `MAX_VIDEO_FRAME_PIXELS`
+(`7680 * 4320` = `33,177,600` pixels, 8K UHD):
+
+- Zero, negative, missing, or non-integer dimensions are rejected with
+  `400 METADATA_INVALID_FIELD`.
+- Dimensions whose product `width * height` exceeds `MAX_VIDEO_FRAME_PIXELS`
+  are rejected with `413 METADATA_OVERSIZED`.
+- Error messages are static and never echo container-supplied values.
+
 ## Receipt Signing-Key History
 
 `GET /api/receipts/signing-keys` returns the public receipt signing-key history
@@ -95,7 +107,7 @@ reports key names only.
 | ANALYTICS_MAX_PENDING_NONCES | integer | 16384 | must be positive | Global maximum stored replay-protection nonces across all sessions (last-resort cap) | no | no |
 | ANALYTICS_PERSISTENCE_ENABLED | string |  |  | Enable or disable analytics persistence to durable storage | no | no |
 | ANALYTICS_ROLLOUT | string | RolloutPhase.SHADOW |  | Analytics rollout phase (off, shadow, canary, full) | no | no |
-| ANALYTICS_SAMPLING_RATE | string |  |  | Sampling rate for analytics (0.0 to 1.0) | no | no |
+| ANALYTICS_SAMPLING_RATE | float | 1.0 | finite, 0.0 to 1.0 | Sampling rate for analytics (finite float in [0.0, 1.0]; non-finite or unparseable values fall back to 1.0 with a warning) | no | no |
 | ANALYTICS_SESSION_REPLAY_PROTECTION | string |  |  | Enable or disable analytics session replay protection | no | no |
 | APP_ENV | string | development |  | Application environment (development, production, etc.) | no | no |
 | CORS_ORIGINS | list of strings | http://localhost:5173,http://127.0.0.1:5173 |  | Comma-separated list of allowed CORS origins | no | no |
@@ -145,7 +157,7 @@ reports key names only.
 | REGISTER_API_KEY_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the primary registration API key (ISO-8601) | yes | no |
 | REGISTER_API_KEY_PREVIOUS | string |  |  | Previous API key for proof registration (used during key rotation) | yes | no |
 | REGISTER_API_KEY_PREVIOUS_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the previous registration API key (ISO-8601) | yes | no |
-| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>) | yes | no |
+| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>[:<iso8601-not-after>]) | yes | no |
 | RETENTION_INTERVAL_SECONDS | integer | 3600 | must be positive | Interval between retention worker runs (seconds) | no | no |
 | RETENTION_WORKER_ENABLED | boolean | false |  | Enable or disable the retention worker | no | no |
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |
@@ -298,7 +310,9 @@ tenant in `backend/db.py` and `backend/worker.py`:
 artifacts using the local WSL Noir toolchain.
 
 The request must include `videoHash`, `credentialSecret`, and
-`nullifierSecret`.
+`nullifierSecret` (plus optional `verifierScope`, default `"0"`, and `epoch`,
+default `0`). On success it returns HTTP `200` with
+`{"ok": true, "proof": { ... }}` containing the generated proof artifacts.
 
 Environment override:
 
@@ -363,8 +377,23 @@ python manage.py retention --run            # purge expired proof events and upl
 python manage.py retention --run --batch-size 500 --session-limit 1000
 python manage.py reconcile --limit 25       # reconcile pending registration txs (max 50)
 python manage.py projection-reconcile --start-ledger 1000 --end-ledger 1100 --contract-id C... --limit 1000
+python manage.py webhook-dead-letter        # list dead-lettered webhook deliveries
+python manage.py webhook-dead-letter --limit 500
+python manage.py webhook-dead-letter --requeue 42 43 --dry-run
+python manage.py webhook-dead-letter --requeue 42 43
 python manage.py --json drift               # machine-readable JSON output
 ```
+
+`webhook-dead-letter` lists deliveries whose retries are exhausted and can
+move selected ids back to `pending`. Listing reports `delivery_id`,
+`subscription_id`, `event_id`, `attempts` (`retry_count + 1`, matching the
+`X-Harpocrates-Attempt` header), `last_status_code` and timestamps. Requeuing
+resets `retry_count` and `next_retry_at` and clears any stale lease so the
+dispatcher retries with the full schedule; ids that are no longer
+`dead_letter` are reported under `skipped`. `--dry-run` reports what would be
+requeued without writing. Neither mode ever reads or prints payloads,
+subscription secrets or URLs. The list is capped at 1,000 rows (`--limit`,
+default 100) and a single requeue accepts at most 500 ids.
 
 `projection-reconcile` is read-only. It compares recognized lifecycle events
 in the inclusive ledger range with `proof_events` rows keyed by
@@ -535,6 +564,12 @@ GET /health   liveness only
 GET /ready    database, ffmpeg/ffprobe, and local worker readiness
 GET /metrics  privacy-safe Prometheus metrics endpoint
 ```
+
+Readiness probes in `readiness.py` run single-flight per dependency (at most one
+in-flight probe thread per dependency at a time, shared across concurrent
+callers) and measure cache TTL freshness with `time.monotonic()` while keeping
+the bounded status vocabulary (`connected`, `disconnected`, `error`,
+`initializing`, plus per-dependency custom labels).
 
 ## Verifier Proof Cache
 

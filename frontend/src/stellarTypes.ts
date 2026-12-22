@@ -88,6 +88,8 @@ export type ChainVerifierState = {
   overlapWindow: string
   rollbackWindow: string
   rollbackWindowEnd: string
+  /** True when the read required a ledger restore and could not be decoded as a normal read. */
+  restoreRequired: boolean
 }
 
 export type ChainProofRecord = {

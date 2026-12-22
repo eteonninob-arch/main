@@ -789,20 +789,22 @@ def _generate_silent_witness(
     if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
         raise BuildError("video hash must be a 32-byte hex string", exit_code=EXIT_USAGE)
 
-    hi_hex = video_hash[:32]
-    lo_hex = video_hash[32:]
-    hi_dec = str(int(hi_hex, 16))
-    lo_dec = str(int(lo_hex, 16))
+    hi_dec = str(int(video_hash[:32], 16))
+    lo_dec = str(int(video_hash[32:], 16))
+    helper_source = repo_root / "zk" / "noir" / "silent_witness_helper"
+    circuit_source = repo_root / "zk" / "noir" / "silent_witness"
 
-    helper_dir = repo_root / "zk" / "noir" / "silent_witness_helper"
-    circuit_dir = repo_root / "zk" / "noir" / "silent_witness"
-    helper_toml = helper_dir / "Prover.toml"
-    circuit_toml = circuit_dir / "Prover.toml"
+    # TemporaryDirectory creates a private (0700) root. All witness inputs,
+    # intermediate artifacts and tool output stay inside this request's tree.
+    with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+        work = Path(work_dir)
+        helper_dir = work / "silent_witness_helper"
+        circuit_dir = work / "silent_witness"
+        shutil.copytree(helper_source, helper_dir)
+        shutil.copytree(circuit_source, circuit_dir)
 
-    helper_backup = helper_toml.read_text(encoding="utf-8") if helper_toml.is_file() else None
-    circuit_backup = circuit_toml.read_text(encoding="utf-8") if circuit_toml.is_file() else None
-
-    try:
+        helper_toml = helper_dir / "Prover.toml"
+        circuit_toml = circuit_dir / "Prover.toml"
         helper_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
@@ -810,6 +812,7 @@ def _generate_silent_witness(
             f'video_hash_lo = "{lo_dec}"\n',
             encoding="utf-8",
         )
+        helper_toml.chmod(0o600)
 
         proc_helper = run_command(
             ["nargo", "execute", "generated_helper"],
@@ -817,15 +820,13 @@ def _generate_silent_witness(
             "silent_witness_helper execution failed",
             runner=runner,
         )
-        combined_out = proc_helper.stdout + proc_helper.stderr
-        raw_fields = re.findall(r"Field\((-?\d+)\)", combined_out)
-        values = [int(v) % BN254_MODULUS for v in raw_fields]
+        raw_fields = re.findall(r"Field\((-?\d+)\)", proc_helper.stdout + proc_helper.stderr)
+        values = [int(value) % BN254_MODULUS for value in raw_fields]
         if len(values) != 2:
-            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}: {values}")
+            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}")
 
         credential_root = f"0x{values[0]:064x}"
         nullifier = f"0x{values[1]:064x}"
-
         circuit_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
@@ -835,25 +836,18 @@ def _generate_silent_witness(
             f'nullifier = "{nullifier}"\n',
             encoding="utf-8",
         )
+        circuit_toml.chmod(0o600)
 
         run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
         run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
         run_command(
             [
-                "bb",
-                "prove",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--bytecode_path",
-                "./target/silent_witness.json",
-                "--witness_path",
-                "./target/witness.gz",
-                "--output_path",
-                "./target",
-                "--output_format",
-                "bytes_and_fields",
+                "bb", "prove", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--bytecode_path", "./target/silent_witness.json",
+                "--witness_path", "./target/witness.gz",
+                "--output_path", "./target",
+                "--output_format", "bytes_and_fields",
             ],
             circuit_dir,
             "bb prove failed",
@@ -861,39 +855,29 @@ def _generate_silent_witness(
         )
         run_command(
             [
-                "bb",
-                "verify",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--vk_path",
-                "./target/vk",
-                "--proof_path",
-                "./target/proof",
-                "--public_inputs_path",
-                "./target/public_inputs",
+                "bb", "verify", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--vk_path", "./target/vk",
+                "--proof_path", "./target/proof",
+                "--public_inputs_path", "./target/public_inputs",
             ],
             circuit_dir,
             "bb verify failed",
             runner=runner,
         )
 
-        out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated" / video_hash.lower())
+        # Only public proof artifacts leave the private workspace.
+        out_path = Path(output_dir) if output_dir else (
+            circuit_source / "target" / "generated" / video_hash.lower()
+        )
         out_path.mkdir(parents=True, exist_ok=True)
-
-        proof_file = circuit_dir / "target" / "proof"
-        public_inputs_file = circuit_dir / "target" / "public_inputs"
-
         dst_proof = out_path / "proof"
         dst_public_inputs = out_path / "public_inputs"
-
-        shutil.copyfile(proof_file, dst_proof)
-        shutil.copyfile(public_inputs_file, dst_public_inputs)
+        shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+        shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
 
         proof_bytes = dst_proof.read_bytes()
         public_inputs_bytes = dst_public_inputs.read_bytes()
-
         manifest = {
             "videoHash": video_hash.lower(),
             "credentialRoot": credential_root.removeprefix("0x"),
@@ -907,11 +891,6 @@ def _generate_silent_witness(
         }
         print(json.dumps(manifest))
         return EXIT_OK
-    finally:
-        if helper_backup is not None:
-            helper_toml.write_text(helper_backup, encoding="utf-8")
-        if circuit_backup is not None:
-            circuit_toml.write_text(circuit_backup, encoding="utf-8")
 
 
 def _generate_aggregator(
@@ -925,189 +904,151 @@ def _generate_aggregator(
 ) -> int:
     batch_count = len(video_hashes)
     if batch_count < 1 or batch_count > 8:
-        err = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "error",
+        print(json.dumps({
+            "protocol": "harpocrates", "version": 1, "type": "error",
             "reasonCode": "oversized",
             "detail": f"batch size must be between 1 and 8 (got {batch_count})",
-        }
-        print(json.dumps(err))
+        }))
         return EXIT_OK
 
-    for i, vh in enumerate(video_hashes):
-        if not re.match(r"^[0-9a-fA-F]{64}$", vh):
-            err = {
-                "protocol": "harpocrates",
-                "version": 1,
-                "type": "error",
+    for index, video_hash in enumerate(video_hashes):
+        if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
+            print(json.dumps({
+                "protocol": "harpocrates", "version": 1, "type": "error",
                 "reasonCode": "malformed",
-                "detail": f"video hash {i} must be a 32-byte hex string",
-            }
-            print(json.dumps(err))
+                "detail": f"video hash {index} must be a 32-byte hex string",
+            }))
             return EXIT_OK
 
-    helper_dir = repo_root / "zk" / "noir" / "silent_witness_aggregator_helper"
-    circuit_dir = repo_root / "zk" / "noir" / "silent_witness_aggregator"
-    helper_toml = helper_dir / "Prover.toml"
-    circuit_toml = circuit_dir / "Prover.toml"
-
-    helper_backup = helper_toml.read_text(encoding="utf-8") if helper_toml.is_file() else None
-    circuit_backup = circuit_toml.read_text(encoding="utf-8") if circuit_toml.is_file() else None
+    helper_source = repo_root / "zk" / "noir" / "silent_witness_aggregator_helper"
+    circuit_source = repo_root / "zk" / "noir" / "silent_witness_aggregator"
 
     try:
-        helper_content = [
-            f'credential_secret = "{credential_secret}"',
-            f'nullifier_secret = "{nullifier_secret}"',
-        ]
-        for i in range(batch_count):
-            vh = video_hashes[i]
-            hi_dec = str(int(vh[:32], 16))
-            lo_dec = str(int(vh[32:], 16))
-            helper_content.append(f'video_hash_hi_{i} = "{hi_dec}"')
-            helper_content.append(f'video_hash_lo_{i} = "{lo_dec}"')
-        for i in range(batch_count, 8):
-            helper_content.append(f'video_hash_hi_{i} = "0"')
-            helper_content.append(f'video_hash_lo_{i} = "0"')
+        with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+            work = Path(work_dir)
+            helper_dir = work / "silent_witness_aggregator_helper"
+            circuit_dir = work / "silent_witness_aggregator"
+            shutil.copytree(helper_source, helper_dir)
+            shutil.copytree(circuit_source, circuit_dir)
 
-        helper_toml.write_text("\n".join(helper_content) + "\n", encoding="utf-8")
+            helper_content = [
+                f'credential_secret = "{credential_secret}"',
+                f'nullifier_secret = "{nullifier_secret}"',
+            ]
+            for index in range(8):
+                if index < batch_count:
+                    video_hash = video_hashes[index]
+                    hi_dec = str(int(video_hash[:32], 16))
+                    lo_dec = str(int(video_hash[32:], 16))
+                else:
+                    hi_dec = lo_dec = "0"
+                helper_content.extend([
+                    f'video_hash_hi_{index} = "{hi_dec}"',
+                    f'video_hash_lo_{index} = "{lo_dec}"',
+                ])
+            helper_toml = helper_dir / "Prover.toml"
+            helper_toml.write_text("\n".join(helper_content) + "\n", encoding="utf-8")
+            helper_toml.chmod(0o600)
 
-        proc_helper = run_command(
-            ["nargo", "execute", "generated_helper"],
-            helper_dir,
-            "silent_witness_aggregator_helper execution failed",
-            runner=runner,
-        )
-        combined_out = proc_helper.stdout + proc_helper.stderr
-        raw_fields = re.findall(r"Field\((-?\d+)\)", combined_out)
-        values = [int(v) % BN254_MODULUS for v in raw_fields]
-        if len(values) != 16:
-            err = {
-                "protocol": "harpocrates",
-                "version": 1,
-                "type": "error",
-                "reasonCode": "dependency-failure",
-                "detail": f"Expected 16 field values from aggregator helper, got {len(values)}",
-            }
-            print(json.dumps(err))
+            proc_helper = run_command(
+                ["nargo", "execute", "generated_helper"],
+                helper_dir,
+                "silent_witness_aggregator_helper execution failed",
+                runner=runner,
+            )
+            raw_fields = re.findall(r"Field\((-?\d+)\)", proc_helper.stdout + proc_helper.stderr)
+            values = [int(value) % BN254_MODULUS for value in raw_fields]
+            if len(values) != 16:
+                print(json.dumps({
+                    "protocol": "harpocrates", "version": 1, "type": "error",
+                    "reasonCode": "dependency-failure",
+                    "detail": f"Expected 16 field values from aggregator helper, got {len(values)}",
+                }))
+                return EXIT_OK
+
+            pairs = [f"0x{value:064x}" for value in values]
+            circuit_content = [
+                f'credential_secret = "{credential_secret}"',
+                f'nullifier_secret = "{nullifier_secret}"',
+            ]
+            for index in range(8):
+                credential_root = pairs[index * 2]
+                nullifier = pairs[index * 2 + 1]
+                if index < batch_count:
+                    video_hash = video_hashes[index]
+                    hi_dec = str(int(video_hash[:32], 16))
+                    lo_dec = str(int(video_hash[32:], 16))
+                else:
+                    hi_dec = lo_dec = "0"
+                circuit_content.extend([
+                    f'video_hash_hi_{index} = "{hi_dec}"',
+                    f'video_hash_lo_{index} = "{lo_dec}"',
+                    f'credential_root_{index} = "{credential_root}"',
+                    f'nullifier_{index} = "{nullifier}"',
+                ])
+            circuit_toml = circuit_dir / "Prover.toml"
+            circuit_toml.write_text("\n".join(circuit_content) + "\n", encoding="utf-8")
+            circuit_toml.chmod(0o600)
+
+            run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
+            run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
+            run_command(
+                [
+                    "bb", "prove", "--scheme", toolchain.proving_scheme,
+                    "--oracle_hash", toolchain.oracle_hash,
+                    "--bytecode_path", "./target/silent_witness_aggregator.json",
+                    "--witness_path", "./target/witness.gz",
+                    "--output_path", "./target",
+                    "--output_format", "bytes_and_fields",
+                ],
+                circuit_dir,
+                "bb prove failed",
+                runner=runner,
+            )
+            run_command(
+                [
+                    "bb", "verify", "--scheme", toolchain.proving_scheme,
+                    "--oracle_hash", toolchain.oracle_hash,
+                    "--vk_path", "./target/vk",
+                    "--proof_path", "./target/proof",
+                    "--public_inputs_path", "./target/public_inputs",
+                ],
+                circuit_dir,
+                "bb verify failed",
+                runner=runner,
+            )
+
+            batch_id = hashlib.sha256(
+                " ".join([*video_hashes, credential_secret, nullifier_secret]).encode("utf-8")
+            ).hexdigest()
+            out_path = Path(output_dir) if output_dir else (
+                circuit_source / "target" / "generated" / f"batch-{batch_id}"
+            )
+            out_path.mkdir(parents=True, exist_ok=True)
+            dst_proof = out_path / "proof"
+            dst_public_inputs = out_path / "public_inputs"
+            shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+            shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
+
+            proof_bytes = dst_proof.read_bytes()
+            public_inputs_bytes = dst_public_inputs.read_bytes()
+            print(json.dumps({
+                "protocol": "harpocrates", "version": 1,
+                "type": "aggregated_batch", "batchId": batch_id,
+                "batchSize": batch_count, "maxBatchSize": 8,
+                "videoHashes": [value.lower() for value in video_hashes],
+                "proof": proof_bytes.hex(), "publicInputs": public_inputs_bytes.hex(),
+                "proofBytes": len(proof_bytes), "publicInputBytes": len(public_inputs_bytes),
+                "proofPath": str(dst_proof), "publicInputsPath": str(dst_public_inputs),
+            }))
             return EXIT_OK
-
-        pairs = [f"0x{v:064x}" for v in values]
-
-        circuit_content = [
-            f'credential_secret = "{credential_secret}"',
-            f'nullifier_secret = "{nullifier_secret}"',
-        ]
-        for i in range(8):
-            cr_root = pairs[i * 2]
-            nullifier = pairs[i * 2 + 1]
-            if i < batch_count:
-                vh = video_hashes[i]
-                hi_dec = str(int(vh[:32], 16))
-                lo_dec = str(int(vh[32:], 16))
-            else:
-                hi_dec = "0"
-                lo_dec = "0"
-            circuit_content.append(f'video_hash_hi_{i} = "{hi_dec}"')
-            circuit_content.append(f'video_hash_lo_{i} = "{lo_dec}"')
-            circuit_content.append(f'credential_root_{i} = "{cr_root}"')
-            circuit_content.append(f'nullifier_{i} = "{nullifier}"')
-
-        circuit_toml.write_text("\n".join(circuit_content) + "\n", encoding="utf-8")
-
-        run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
-        run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
-        run_command(
-            [
-                "bb",
-                "prove",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--bytecode_path",
-                "./target/silent_witness_aggregator.json",
-                "--witness_path",
-                "./target/witness.gz",
-                "--output_path",
-                "./target",
-                "--output_format",
-                "bytes_and_fields",
-            ],
-            circuit_dir,
-            "bb prove failed",
-            runner=runner,
-        )
-        run_command(
-            [
-                "bb",
-                "verify",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--vk_path",
-                "./target/vk",
-                "--proof_path",
-                "./target/proof",
-                "--public_inputs_path",
-                "./target/public_inputs",
-            ],
-            circuit_dir,
-            "bb verify failed",
-            runner=runner,
-        )
-
-        all_args_str = " ".join([*video_hashes, credential_secret, nullifier_secret])
-        batch_id = hashlib.sha256(all_args_str.encode("utf-8")).hexdigest()
-
-        out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated" / f"batch-{batch_id}")
-        out_path.mkdir(parents=True, exist_ok=True)
-
-        proof_file = circuit_dir / "target" / "proof"
-        public_inputs_file = circuit_dir / "target" / "public_inputs"
-
-        dst_proof = out_path / "proof"
-        dst_public_inputs = out_path / "public_inputs"
-
-        shutil.copyfile(proof_file, dst_proof)
-        shutil.copyfile(public_inputs_file, dst_public_inputs)
-
-        proof_bytes = dst_proof.read_bytes()
-        public_inputs_bytes = dst_public_inputs.read_bytes()
-
-        manifest = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "aggregated_batch",
-            "batchId": batch_id,
-            "batchSize": batch_count,
-            "maxBatchSize": 8,
-            "videoHashes": [vh.lower() for vh in video_hashes],
-            "proof": proof_bytes.hex(),
-            "publicInputs": public_inputs_bytes.hex(),
-            "proofBytes": len(proof_bytes),
-            "publicInputBytes": len(public_inputs_bytes),
-            "proofPath": str(dst_proof),
-            "publicInputsPath": str(dst_public_inputs),
-        }
-        print(json.dumps(manifest))
-        return EXIT_OK
     except Exception as exc:
-        err = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "error",
+        print(json.dumps({
+            "protocol": "harpocrates", "version": 1, "type": "error",
             "reasonCode": "dependency-failure",
             "detail": f"Aggregator script failed unexpectedly: {exc}",
-        }
-        print(json.dumps(err))
+        }))
         return EXIT_OK
-    finally:
-        if helper_backup is not None:
-            helper_toml.write_text(helper_backup, encoding="utf-8")
-        if circuit_backup is not None:
-            circuit_toml.write_text(circuit_backup, encoding="utf-8")
 
 
 def _generate_generic_circuit(
@@ -1117,60 +1058,47 @@ def _generate_generic_circuit(
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
-    circuit_dir = repo_root / "zk" / "noir" / circuit
-    if not circuit_dir.is_dir():
-        raise BuildError(f"Circuit directory does not exist: {circuit_dir}")
+    circuit_source = repo_root / "zk" / "noir" / circuit
+    if not circuit_source.is_dir():
+        raise BuildError(f"Circuit directory does not exist: {circuit_source}")
 
-    run_command(["nargo", "check"], circuit_dir, f"nargo check failed for {circuit}", runner=runner)
-    run_command(["nargo", "execute", "witness"], circuit_dir, f"witness execution failed for {circuit}", runner=runner)
-    run_command(
-        [
-            "bb",
-            "prove",
-            "--scheme",
-            toolchain.proving_scheme,
-            "--oracle_hash",
-            toolchain.oracle_hash,
-            "--bytecode_path",
-            f"./target/{circuit}.json",
-            "--witness_path",
-            "./target/witness.gz",
-            "--output_path",
-            "./target",
-            "--output_format",
-            "bytes_and_fields",
-        ],
-        circuit_dir,
-        f"bb prove failed for {circuit}",
-        runner=runner,
-    )
+    with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+        circuit_dir = Path(work_dir) / circuit
+        shutil.copytree(circuit_source, circuit_dir)
+        run_command(["nargo", "check"], circuit_dir, f"nargo check failed for {circuit}", runner=runner)
+        run_command(["nargo", "execute", "witness"], circuit_dir, f"witness execution failed for {circuit}", runner=runner)
+        run_command(
+            [
+                "bb", "prove", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--bytecode_path", f"./target/{circuit}.json",
+                "--witness_path", "./target/witness.gz",
+                "--output_path", "./target",
+                "--output_format", "bytes_and_fields",
+            ],
+            circuit_dir,
+            f"bb prove failed for {circuit}",
+            runner=runner,
+        )
 
-    out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated")
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    proof_file = circuit_dir / "target" / "proof"
-    public_inputs_file = circuit_dir / "target" / "public_inputs"
-
-    dst_proof = out_path / "proof"
-    dst_public_inputs = out_path / "public_inputs"
-
-    shutil.copyfile(proof_file, dst_proof)
-    shutil.copyfile(public_inputs_file, dst_public_inputs)
-
-    proof_bytes = dst_proof.read_bytes()
-    public_inputs_bytes = dst_public_inputs.read_bytes()
-
-    manifest = {
-        "circuit": circuit,
-        "proof": proof_bytes.hex(),
-        "publicInputs": public_inputs_bytes.hex(),
-        "proofBytes": len(proof_bytes),
-        "publicInputBytes": len(public_inputs_bytes),
-        "proofPath": str(dst_proof),
-        "publicInputsPath": str(dst_public_inputs),
-    }
-    print(json.dumps(manifest))
-    return EXIT_OK
+        # Keep only public outputs outside the private, automatically-cleaned workspace.
+        out_path = Path(output_dir) if output_dir else (
+            circuit_source / "target" / "generated"
+        )
+        out_path.mkdir(parents=True, exist_ok=True)
+        dst_proof = out_path / "proof"
+        dst_public_inputs = out_path / "public_inputs"
+        shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+        shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
+        proof_bytes = dst_proof.read_bytes()
+        public_inputs_bytes = dst_public_inputs.read_bytes()
+        print(json.dumps({
+            "circuit": circuit, "proof": proof_bytes.hex(),
+            "publicInputs": public_inputs_bytes.hex(),
+            "proofBytes": len(proof_bytes), "publicInputBytes": len(public_inputs_bytes),
+            "proofPath": str(dst_proof), "publicInputsPath": str(dst_public_inputs),
+        }))
+        return EXIT_OK
 
 
 def _read_secrets_from_stdin(stdin: TextIO | None = None) -> tuple[str, str]:
